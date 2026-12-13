@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Profiling;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 
@@ -16,6 +17,9 @@ namespace Abecombe.ComputeUtilities
         public bool IsInitialized => _shader != null;
 
         private Dictionary<string, ComputeKernel> _kernels = new();
+#if ENABLE_PROFILER
+        private readonly Dictionary<int, string> _kernelNames = new();
+#endif
 
         private Dictionary<string, int> _propertyIdByName = new();
         private Dictionary<(string, string[]), int[]> _propertyIdsByName = new();
@@ -30,6 +34,9 @@ namespace Abecombe.ComputeUtilities
         public void Init()
         {
             _kernels.Clear();
+#if ENABLE_PROFILER
+            _kernelNames.Clear();
+#endif
             _propertyIdByName.Clear();
             _propertyIdsByName.Clear();
             _localKeywordByName.Clear();
@@ -63,6 +70,9 @@ namespace Abecombe.ComputeUtilities
 
             kernel = new ComputeKernel(this, name);
             _kernels.Add(name, kernel);
+#if ENABLE_PROFILER
+            _kernelNames[kernel.Index] = name;
+#endif
             return kernel;
         }
 
@@ -1225,6 +1235,72 @@ namespace Abecombe.ComputeUtilities
         }
         #endregion
 
+#if ENABLE_PROFILER
+        [ThreadStatic] private static CommandBuffer _profiledBuffer;
+        [ThreadStatic] private static Func<ComputeShader, int, string, CustomSampler> _getSampler;
+#endif
+
+        /// <summary>
+        /// Profiles direct and indirect CommandBuffer dispatches on this thread until disposed.
+        /// The callback receives the shader, kernel index and name (null for an unknown index).
+        /// Return a cached GPU sampler or null to skip a dispatch. Dispose in reverse order.
+        /// This scope is inert when ENABLE_PROFILER is not defined.
+        /// </summary>
+        public readonly struct DispatchProfilingScope : IDisposable
+        {
+#if ENABLE_PROFILER
+            private readonly CommandBuffer _previousBuffer;
+            private readonly Func<ComputeShader, int, string, CustomSampler> _previousSampler;
+#endif
+
+            public DispatchProfilingScope(CommandBuffer buffer, Func<ComputeShader, int, string, CustomSampler> getSampler)
+            {
+#if ENABLE_PROFILER
+                _previousBuffer = _profiledBuffer;
+                _previousSampler = _getSampler;
+                _profiledBuffer = buffer;
+                _getSampler = getSampler;
+#endif
+            }
+
+            public void Dispose()
+            {
+#if ENABLE_PROFILER
+                _profiledBuffer = _previousBuffer;
+                _getSampler = _previousSampler;
+#endif
+            }
+        }
+
+#if ENABLE_PROFILER
+        private readonly struct DispatchSample : IDisposable
+        {
+            private readonly CommandBuffer _buffer;
+            private readonly CustomSampler _sampler;
+
+            public DispatchSample(CommandBuffer buffer, CustomSampler sampler)
+            {
+                _buffer = buffer;
+                _sampler = sampler;
+                if (sampler != null) buffer.BeginSample(sampler);
+            }
+
+            public void Dispose()
+            {
+                if (_sampler != null) _buffer.EndSample(_sampler);
+            }
+        }
+
+        private DispatchSample BeginDispatchSample(CommandBuffer cb, int kernelIndex)
+        {
+            if (_getSampler == null || !ReferenceEquals(cb, _profiledBuffer))
+                return default;
+
+            _kernelNames.TryGetValue(kernelIndex, out var name);
+            return new DispatchSample(cb, _getSampler(Shader, kernelIndex, name));
+        }
+#endif
+
         #region DispatchGroups
         public void DispatchGroups(int kernelIndex, int threadGroupsX, int threadGroupsY = 1, int threadGroupsZ = 1)
         {
@@ -1239,6 +1315,9 @@ namespace Abecombe.ComputeUtilities
         public void DispatchGroups(CommandBuffer cb, int kernelIndex, int threadGroupsX, int threadGroupsY = 1, int threadGroupsZ = 1)
         {
             SetDispatchKeywords(cb, false);
+#if ENABLE_PROFILER
+            using var sample = BeginDispatchSample(cb, kernelIndex);
+#endif
             cb.DispatchCompute(Shader, kernelIndex, threadGroupsX, threadGroupsY, threadGroupsZ);
         }
         public void DispatchGroups(CommandBuffer cb, ComputeKernel kernel, int threadGroupsX, int threadGroupsY = 1, int threadGroupsZ = 1)
@@ -1271,6 +1350,9 @@ namespace Abecombe.ComputeUtilities
         public void DispatchIndirect(CommandBuffer cb, int kernelIndex, GraphicsBuffer argsBuffer, uint argsOffset = 0)
         {
             SetDispatchKeywords(cb, true);
+#if ENABLE_PROFILER
+            using var sample = BeginDispatchSample(cb, kernelIndex);
+#endif
             cb.DispatchCompute(Shader, kernelIndex, argsBuffer, argsOffset);
         }
         public void DispatchIndirect(CommandBuffer cb, ComputeKernel kernel, GraphicsBuffer argsBuffer, uint argsOffset = 0)
